@@ -1,0 +1,268 @@
+import os
+import time
+from collections import deque
+
+import cv2
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+from crowd_analyzer import PersonDetector, analyze_frame, draw_overlay
+from rules_engine import (
+    Zone, CentroidTracker, detect_faces, evaluate_rule, PRESET_RULES, Rule
+)
+
+SNAPSHOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "snapshots")
+os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+
+st.set_page_config(page_title="Universal Safety Monitoring Engine", layout="wide")
+
+st.title("🛡️ Real-Time Universal Safety Monitoring Engine")
+st.caption(
+    "One detection pipeline. Swap the rule below and the same camera feed "
+    "becomes a crowd-safety monitor, an exam proctor, a loitering detector, "
+    "a zone-capacity checker, or an inactivity/fall-risk monitor."
+)
+
+# --------------------------------------------------------------------------- #
+# Sidebar: mode + settings
+# --------------------------------------------------------------------------- #
+st.sidebar.header("⚙️ Monitoring Mode")
+mode_key = st.sidebar.selectbox(
+    "Choose what this feed should watch for",
+    options=list(PRESET_RULES.keys()),
+    format_func=lambda k: PRESET_RULES[k].name,
+)
+active_rule: Rule = PRESET_RULES[mode_key]
+
+st.sidebar.markdown("---")
+source_type = st.sidebar.radio("Video source", ["Upload video", "Webcam"])
+conf_thresh = st.sidebar.slider("Detection confidence", 0.1, 0.9, 0.35, 0.05)
+frame_skip = st.sidebar.slider("Process every Nth frame", 1, 5, 2)
+
+# Rule-specific tunables
+if active_rule.rule_type == "crowd_density":
+    active_rule.threshold = st.sidebar.slider("Risk score alert threshold", 0, 100, int(active_rule.threshold))
+elif active_rule.rule_type == "zone_occupancy":
+    active_rule.threshold = st.sidebar.slider("Max people allowed in zone", 1, 50, int(active_rule.threshold))
+elif active_rule.rule_type == "face_count":
+    active_rule.expected_value = st.sidebar.slider("Expected number of faces", 0, 5, active_rule.expected_value)
+elif active_rule.rule_type == "loitering":
+    active_rule.seconds = st.sidebar.slider("Max seconds allowed in zone", 1, 60, int(active_rule.seconds))
+elif active_rule.rule_type == "no_motion":
+    active_rule.seconds = st.sidebar.slider("Seconds of no motion before alert", 1, 60, int(active_rule.seconds))
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("Zone (used by zone_occupancy / loitering)")
+use_full_frame = st.sidebar.checkbox("Use full frame as zone", value=True)
+if not use_full_frame:
+    zx1 = st.sidebar.slider("Zone X1 (%)", 0, 100, 10)
+    zy1 = st.sidebar.slider("Zone Y1 (%)", 0, 100, 10)
+    zx2 = st.sidebar.slider("Zone X2 (%)", 0, 100, 90)
+    zy2 = st.sidebar.slider("Zone Y2 (%)", 0, 100, 90)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("📸 Auto-Snapshot")
+snapshot_enabled = st.sidebar.checkbox("Save a photo when crowd exceeds threshold", value=True)
+snapshot_people_threshold = st.sidebar.slider("People count that triggers a snapshot", 2, 20, 4)
+snapshot_cooldown = st.sidebar.slider("Cooldown between snapshots (seconds)", 1, 30, 5)
+st.sidebar.caption(f"Saving to: `{SNAPSHOT_DIR}`")
+force_snapshot = st.sidebar.button("📸 Take test snapshot now")
+
+st.sidebar.markdown("---")
+st.sidebar.markdown(
+    "**Architecture**\n"
+    "1. YOLOv8 detects people every frame\n"
+    "2. Density heatmap + optical flow + face detector + tracker "
+    "produce reusable signals\n"
+    "3. The **active rule** (chosen above) decides what counts as a violation\n"
+    "4. Same pipeline, different rule = different product"
+)
+
+# --------------------------------------------------------------------------- #
+# Session state
+# --------------------------------------------------------------------------- #
+if "alert_log" not in st.session_state:
+    st.session_state.alert_log = []
+if "history" not in st.session_state:
+    st.session_state.history = deque(maxlen=200)
+if "running" not in st.session_state:
+    st.session_state.running = False
+if "tracker" not in st.session_state:
+    st.session_state.tracker = CentroidTracker()
+if "last_snapshot_time" not in st.session_state:
+    st.session_state.last_snapshot_time = 0.0
+if "snapshot_log" not in st.session_state:
+    st.session_state.snapshot_log = []
+
+
+@st.cache_resource
+def load_detector(conf):
+    return PersonDetector(model_path="yolov8n.pt", conf=conf)
+
+
+# --------------------------------------------------------------------------- #
+# Source
+# --------------------------------------------------------------------------- #
+video_path = None
+if source_type == "Upload video":
+    uploaded = st.sidebar.file_uploader("Upload video", type=["mp4", "avi", "mov", "mkv"])
+    if uploaded is not None:
+        video_path = f"/tmp/{uploaded.name}"
+        with open(video_path, "wb") as f:
+            f.write(uploaded.read())
+else:
+    video_path = 0
+
+run = st.sidebar.button("▶️ Start Monitoring", type="primary")
+stop = st.sidebar.button("⏹️ Stop")
+if run:
+    st.session_state.running = True
+    st.session_state.tracker = CentroidTracker()
+    st.session_state.alert_log = []
+if stop:
+    st.session_state.running = False
+
+# --------------------------------------------------------------------------- #
+# Layout
+# --------------------------------------------------------------------------- #
+col1, col2 = st.columns([2, 1])
+frame_placeholder = col1.empty()
+metrics_placeholder = col2.container()
+chart_placeholder = st.empty()
+alert_placeholder = st.empty()
+snapshot_gallery_placeholder = st.empty()
+
+# --------------------------------------------------------------------------- #
+# Main loop
+# --------------------------------------------------------------------------- #
+if st.session_state.running:
+    if video_path is None:
+        st.warning("Upload a video first (or choose Webcam).")
+        st.session_state.running = False
+    else:
+        try:
+            detector = load_detector(conf_thresh)
+        except ImportError as e:
+            st.error(str(e))
+            st.stop()
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            st.error("Could not open video source.")
+            st.session_state.running = False
+        else:
+            prev_gray = None
+            frame_idx = 0
+
+            while cap.isOpened() and st.session_state.running:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                frame_idx += 1
+                if frame_idx % frame_skip != 0:
+                    continue
+
+                frame = cv2.resize(frame, (960, 540))
+                h, w = frame.shape[:2]
+
+                zone = None
+                if not use_full_frame:
+                    zone = Zone.rectangle(
+                        int(w * zx1 / 100), int(h * zy1 / 100),
+                        int(w * zx2 / 100), int(h * zy2 / 100), name="Zone"
+                    )
+                active_rule.zone = zone
+
+                analysis, prev_gray = analyze_frame(frame, detector, prev_gray)
+                tracks = st.session_state.tracker.update(analysis.centroids)
+                faces = detect_faces(frame) if active_rule.rule_type == "face_count" else []
+
+                result = evaluate_rule(
+                    active_rule,
+                    risk_score=analysis.risk_score,
+                    centroids=analysis.centroids,
+                    tracks=tracks,
+                    flow_magnitude=analysis.flow_magnitude,
+                    faces=faces,
+                )
+
+                annotated = draw_overlay(frame, analysis)
+                if zone is not None:
+                    annotated = zone.draw(annotated)
+                for (x1, y1, x2, y2) in faces:
+                    cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 0, 255), 2)
+
+                status_color = (0, 0, 255) if result.triggered else (0, 200, 0)
+                status_text = "VIOLATION" if result.triggered else "OK"
+                cv2.rectangle(annotated, (0, h - 35), (w, h), (30, 30, 30), -1)
+                cv2.putText(annotated, f"{active_rule.name}: {status_text}", (10, h - 10),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, status_color, 2)
+
+                frame_placeholder.image(
+                    cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), channels="RGB", use_container_width=True
+                )
+
+                # --- Auto-snapshot when crowd exceeds threshold ---
+                people_now = len(analysis.centroids)
+                should_capture = snapshot_enabled and people_now >= snapshot_people_threshold
+                now = time.time()
+                cooldown_ok = (now - st.session_state.last_snapshot_time) >= snapshot_cooldown
+
+                if (should_capture and cooldown_ok) or force_snapshot:
+                    ts = time.strftime("%Y%m%d_%H%M%S")
+                    fname = os.path.join(SNAPSHOT_DIR, f"crowd_{ts}_{people_now}ppl.jpg")
+                    ok = cv2.imwrite(fname, annotated)
+                    if ok:
+                        st.session_state.last_snapshot_time = now
+                        st.session_state.snapshot_log.append((fname, ts, people_now, active_rule.name))
+                        st.session_state.snapshot_log = st.session_state.snapshot_log[-12:]
+                        st.toast(f"📸 Snapshot saved ({people_now} people)")
+                    else:
+                        st.error(f"Failed to save snapshot to {fname} — check folder permissions.")
+                    force_snapshot = False
+
+                with metrics_placeholder:
+                    st.markdown(f"### Mode: **{active_rule.name}**")
+                    st.metric("People detected", len(analysis.centroids))
+                    st.metric("Rule value", f"{result.value:.2f}")
+                    if result.triggered:
+                        st.error(f"⚠️ {result.message}")
+                    else:
+                        st.success(f"✅ {result.message}")
+
+                st.session_state.history.append(
+                    {"frame": frame_idx, "people": len(analysis.centroids), "rule_value": result.value}
+                )
+                hist_df = pd.DataFrame(st.session_state.history)
+                if not hist_df.empty:
+                    chart_placeholder.line_chart(hist_df.set_index("frame")[["people", "rule_value"]])
+
+                if result.triggered:
+                    ts = time.strftime("%H:%M:%S")
+                    msg = f"[{ts}] ⚠️ {active_rule.name} — {result.message}"
+                    st.session_state.alert_log.append(msg)
+                    st.session_state.alert_log = st.session_state.alert_log[-15:]
+
+                if st.session_state.alert_log:
+                    with alert_placeholder.container():
+                        st.markdown("**🔔 Alert Log**")
+                        for m in reversed(st.session_state.alert_log):
+                            st.error(m)
+
+                if st.session_state.snapshot_log:
+                    with snapshot_gallery_placeholder.container():
+                        st.markdown(f"**📸 Auto-captured snapshots (≥ {snapshot_people_threshold} people)**")
+                        cols = st.columns(6)
+                        for i, (path, ts, count, mode_name) in enumerate(reversed(st.session_state.snapshot_log[-6:])):
+                            with cols[i % 6]:
+                                st.image(path, caption=f"{ts} • {count}p • {mode_name}", use_container_width=True)
+
+            cap.release()
+            st.session_state.running = False
+            st.info("Video finished / stopped.")
+else:
+    st.info("Choose a monitoring mode + video source in the sidebar, then click **Start Monitoring**.")
+    frame_placeholder.image(
+        np.zeros((540, 960, 3), dtype=np.uint8), caption="Waiting for feed...", use_container_width=True
+    )

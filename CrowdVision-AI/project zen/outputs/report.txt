@@ -1,0 +1,15 @@
+============================================================
+CrowdVision AI -- Session Report
+============================================================
+Generated: 2026-07-13 10:23:49
+
+Frames processed            : 46
+Average people count        : 0.0
+Maximum people count        : 0
+Peak risk score             : 32.8
+Average risk score          : 6.43
+Alerts generated            : 0
+Recommendations             : MEDIUM risk observed. Standby monitoring.
+
+Total alerts logged      : 0
+Critical snapshots saved : 0
